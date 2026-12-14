@@ -1,0 +1,894 @@
+name: Build ToE3 Overlay APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate Full Android Project
+        run: |
+          mkdir -p app/src/main/java/com/custom/toe3overlay
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ToE3ManualOverlay"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx1536m
+          android.useAndroidX=false
+          kotlin.code.style=official
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.custom.toe3overlay'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.custom.toe3overlay"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">ToE3 Manual Shifter</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/accessibility_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/app_name"
+              android:notificationTimeout="100" />
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:enabled="true"
+                      android:exported="false" />
+
+                  <service
+                      android:name=".TouchInjectorService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/custom/toe3overlay/TouchInjectorService.kt
+          package com.custom.toe3overlay
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+
+          class TouchInjectorService : AccessibilityService() {
+
+              companion object {
+                  var instance: TouchInjectorService? = null
+              }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun tapMultipleTimes(x: Float, y: Float, count: Int) {
+                  val handler = Handler(Looper.getMainLooper())
+                  for (i in 0 until count) {
+                      handler.postDelayed({
+                          performSingleTap(x, y)
+                      }, i * 85L)
+                  }
+              }
+
+              private fun performSingleTap(x: Float, y: Float) {
+                  if (x <= 0f || y <= 0f) return
+                  val path = Path().apply { moveTo(x, y) }
+                  val stroke = GestureDescription.StrokeDescription(path, 0L, 35L)
+                  val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  instance = null
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/custom/toe3overlay/OverlayService.kt
+          package com.custom.toe3overlay
+
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.*
+          import android.os.Build
+          import android.os.IBinder
+          import android.view.*
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class OverlayService : Service() {
+
+              private lateinit var windowManager: WindowManager
+              private lateinit var prefs: SharedPreferences
+
+              private lateinit var controlBar: View
+              private lateinit var clutchView: ClutchPedalView
+              private lateinit var shifterView: HShifterView
+              private lateinit var targetPlusView: TextView
+              private lateinit var targetMinusView: TextView
+
+              private var isEditMode = false
+              private var showTargets = false
+              private var isClutchPressed = false
+              private var currentGear = 0
+
+              private var shiftUpRawX = 1400f
+              private var shiftUpRawY = 450f
+              private var shiftDownRawX = 1400f
+              private var shiftDownRawY = 620f
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  prefs = getSharedPreferences("toe3_prefs", Context.MODE_PRIVATE)
+
+                  shiftUpRawX = prefs.getFloat("up_raw_x", 1400f)
+                  shiftUpRawY = prefs.getFloat("up_raw_y", 450f)
+                  shiftDownRawX = prefs.getFloat("down_raw_x", 1400f)
+                  shiftDownRawY = prefs.getFloat("down_raw_y", 620f)
+
+                  setupControlBar()
+                  setupClutchOverlay()
+                  setupShifterOverlay()
+                  setupTargetMarkers()
+              }
+
+              private fun createLayoutParams(x: Int, y: Int, touchable: Boolean = true): WindowManager.LayoutParams {
+                  val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  } else {
+                      @Suppress("DEPRECATION")
+                      WindowManager.LayoutParams.TYPE_PHONE
+                  }
+
+                  var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                  if (!touchable) {
+                      flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  }
+
+                  return WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      type,
+                      flags,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      this.x = x
+                      this.y = y
+                  }
+              }
+
+              private fun setupControlBar() {
+                  val barParams = createLayoutParams(prefs.getInt("bar_x", 40), prefs.getInt("bar_y", 20))
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setBackgroundColor(Color.parseColor("#CC121212"))
+                      setPadding(12, 6, 12, 6)
+                  }
+
+                  val btnEdit = Button(this).apply {
+                      text = "Edit: OFF"
+                      textSize = 11f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#333333"))
+                  }
+
+                  val btnTarget = Button(this).apply {
+                      text = "Titik +/-"
+                      textSize = 11f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#333333"))
+                  }
+
+                  val btnClose = Button(this).apply {
+                      text = "X"
+                      textSize = 11f
+                      setTextColor(Color.parseColor("#FF5252"))
+                      setBackgroundColor(Color.parseColor("#333333"))
+                      setOnClickListener { stopSelf() }
+                  }
+
+                  btnEdit.setOnClickListener {
+                      isEditMode = !isEditMode
+                      btnEdit.text = if (isEditMode) "Edit: ON" else "Edit: OFF"
+                      btnEdit.setBackgroundColor(if (isEditMode) Color.parseColor("#FF6D00") else Color.parseColor("#333333"))
+                      clutchView.invalidate()
+                      shifterView.invalidate()
+                  }
+
+                  btnTarget.setOnClickListener {
+                      showTargets = !showTargets
+                      updateTargetVisibility()
+                  }
+
+                  layout.addView(btnEdit)
+                  layout.addView(btnTarget)
+                  layout.addView(btnClose)
+
+                  controlBar = layout
+                  windowManager.addView(controlBar, barParams)
+              }
+
+              private fun setupClutchOverlay() {
+                  val scale = prefs.getFloat("clutch_scale", 1.0f)
+                  val alphaVal = prefs.getFloat("overlay_alpha", 0.85f)
+                  val params = createLayoutParams(
+                      prefs.getInt("clutch_x", 80),
+                      prefs.getInt("clutch_y", 420)
+                  )
+
+                  clutchView = ClutchPedalView(this, scale).apply {
+                      alpha = alphaVal
+                  }
+
+                  var initX = 0
+                  var initY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+
+                  clutchView.setOnTouchListener { _, event ->
+                      if (isEditMode) {
+                          when (event.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  initX = params.x
+                                  initY = params.y
+                                  touchX = event.rawX
+                                  touchY = event.rawY
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  params.x = initX + (event.rawX - touchX).toInt()
+                                  params.y = initY + (event.rawY - touchY).toInt()
+                                  windowManager.updateViewLayout(clutchView, params)
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  prefs.edit().putInt("clutch_x", params.x).putInt("clutch_y", params.y).apply()
+                              }
+                          }
+                      } else {
+                          when (event.action) {
+                              MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                                  isClutchPressed = true
+                                  clutchView.pressed = true
+                                  clutchView.invalidate()
+                              }
+                              MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                  isClutchPressed = false
+                                  clutchView.pressed = false
+                                  clutchView.invalidate()
+                              }
+                          }
+                      }
+                      true
+                  }
+
+                  windowManager.addView(clutchView, params)
+              }
+
+              private fun setupShifterOverlay() {
+                  val scale = prefs.getFloat("shifter_scale", 1.0f)
+                  val alphaVal = prefs.getFloat("overlay_alpha", 0.85f)
+                  val params = createLayoutParams(
+                      prefs.getInt("shifter_x", 1100),
+                      prefs.getInt("shifter_y", 380)
+                  )
+
+                  shifterView = HShifterView(this, scale).apply {
+                      alpha = alphaVal
+                  }
+
+                  var initX = 0
+                  var initY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+
+                  shifterView.setOnTouchListener { _, event ->
+                      if (isEditMode) {
+                          when (event.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  initX = params.x
+                                  initY = params.y
+                                  touchX = event.rawX
+                                  touchY = event.rawY
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  params.x = initX + (event.rawX - touchX).toInt()
+                                  params.y = initY + (event.rawY - touchY).toInt()
+                                  windowManager.updateViewLayout(shifterView, params)
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  prefs.edit().putInt("shifter_x", params.x).putInt("shifter_y", params.y).apply()
+                              }
+                          }
+                      } else {
+                          when (event.action) {
+                              MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                                  shifterView.updateKnobPosition(event.x, event.y)
+                                  val hoveredGear = shifterView.detectGearAt(event.x, event.y)
+                                  if (hoveredGear != null && hoveredGear != currentGear && isClutchPressed) {
+                                      val diff = hoveredGear - currentGear
+                                      triggerSequentialShift(diff)
+                                      currentGear = hoveredGear
+                                      shifterView.activeGear = currentGear
+                                  }
+                                  shifterView.invalidate()
+                              }
+                              MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                  shifterView.snapKnobToGear(currentGear)
+                                  shifterView.invalidate()
+                              }
+                          }
+                      }
+                      true
+                  }
+
+                  windowManager.addView(shifterView, params)
+              }
+
+              private fun setupTargetMarkers() {
+                  targetPlusView = createTargetBadge("+", Color.parseColor("#CC00C853"))
+                  targetMinusView = createTargetBadge("-", Color.parseColor("#CCD50000"))
+
+                  val plusParams = createLayoutParams(prefs.getInt("plus_win_x", 1350), prefs.getInt("plus_win_y", 420), touchable = false)
+                  val minusParams = createLayoutParams(prefs.getInt("minus_win_x", 1350), prefs.getInt("minus_win_y", 580), touchable = false)
+
+                  targetPlusView.alpha = 0f
+                  targetMinusView.alpha = 0f
+
+                  attachTargetDrag(targetPlusView, plusParams, "plus_win", "up_raw")
+                  attachTargetDrag(targetMinusView, minusParams, "minus_win", "down_raw")
+
+                  windowManager.addView(targetPlusView, plusParams)
+                  windowManager.addView(targetMinusView, minusParams)
+              }
+
+              private fun createTargetBadge(symbol: String, bgColor: Int): TextView {
+                  return TextView(this).apply {
+                      text = symbol
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(bgColor)
+                      width = 90
+                      height = 90
+                  }
+              }
+
+              private fun attachTargetDrag(view: TextView, params: WindowManager.LayoutParams, winKey: String, rawKey: String) {
+                  var initX = 0
+                  var initY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+
+                  view.setOnTouchListener { v, event ->
+                      when (event.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              initX = params.x
+                              initY = params.y
+                              touchX = event.rawX
+                              touchY = event.rawY
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = initX + (event.rawX - touchX).toInt()
+                              params.y = initY + (event.rawY - touchY).toInt()
+                              windowManager.updateViewLayout(v, params)
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              val loc = IntArray(2)
+                              v.getLocationOnScreen(loc)
+                              val centerX = loc[0] + (v.width / 2f)
+                              val centerY = loc[1] + (v.height / 2f)
+
+                              if (rawKey == "up_raw") {
+                                  shiftUpRawX = centerX
+                                  shiftUpRawY = centerY
+                              } else {
+                                  shiftDownRawX = centerX
+                                  shiftDownRawY = centerY
+                              }
+
+                              prefs.edit()
+                                  .putInt("${winKey}_x", params.x)
+                                  .putInt("${winKey}_y", params.y)
+                                  .putFloat("${rawKey}_x", centerX)
+                                  .putFloat("${rawKey}_y", centerY)
+                                  .apply()
+                          }
+                      }
+                      true
+                  }
+              }
+
+              private fun updateTargetVisibility() {
+                  val plusParams = targetPlusView.layoutParams as WindowManager.LayoutParams
+                  val minusParams = targetMinusView.layoutParams as WindowManager.LayoutParams
+
+                  if (showTargets) {
+                      plusParams.flags = plusParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                      minusParams.flags = minusParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                      targetPlusView.alpha = 1f
+                      targetMinusView.alpha = 1f
+                  } else {
+                      plusParams.flags = plusParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                      minusParams.flags = minusParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                      targetPlusView.alpha = 0f
+                      targetMinusView.alpha = 0f
+                  }
+                  windowManager.updateViewLayout(targetPlusView, plusParams)
+                  windowManager.updateViewLayout(targetMinusView, minusParams)
+              }
+
+              private fun triggerSequentialShift(diff: Int) {
+                  val service = TouchInjectorService.instance ?: return
+                  val taps = abs(diff)
+                  val x = if (diff > 0) shiftUpRawX else shiftDownRawX
+                  val y = if (diff > 0) shiftUpRawY else shiftDownRawY
+                  service.tapMultipleTimes(x, y, taps)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  if (::controlBar.isInitialized) windowManager.removeView(controlBar)
+                  if (::clutchView.isInitialized) windowManager.removeView(clutchView)
+                  if (::shifterView.isInitialized) windowManager.removeView(shifterView)
+                  if (::targetPlusView.isInitialized) windowManager.removeView(targetPlusView)
+                  if (::targetMinusView.isInitialized) windowManager.removeView(targetMinusView)
+              }
+
+              inner class ClutchPedalView(context: Context, scale: Float) : View(context) {
+                  var pressed = false
+                  private val w = (130 * scale).toInt()
+                  private val h = (250 * scale).toInt()
+
+                  private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#AA1A1A1A") }
+                  private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      strokeWidth = 4f
+                      color = Color.WHITE
+                  }
+                  private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF6D00") }
+                  private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.WHITE
+                      textSize = 26f * scale
+                      textAlign = Paint.Align.CENTER
+                      typeface = Typeface.DEFAULT_BOLD
+                  }
+
+                  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                      setMeasuredDimension(w, h)
+                  }
+
+                  override fun onDraw(canvas: Canvas) {
+                      val rect = RectF(4f, 4f, width - 4f, height - 4f)
+                      canvas.drawRoundRect(rect, 18f, 18f, bgPaint)
+
+                      if (pressed) {
+                          canvas.drawRoundRect(RectF(10f, 10f, width - 10f, height - 10f), 14f, 14f, fillPaint)
+                      }
+
+                      borderPaint.color = if (isEditMode) Color.CYAN else Color.WHITE
+                      canvas.drawRoundRect(rect, 18f, 18f, borderPaint)
+                      canvas.drawText("CLUTCH", width / 2f, height / 2f + 8f, textPaint)
+                  }
+              }
+
+              inner class HShifterView(context: Context, scale: Float) : View(context) {
+                  var activeGear = 0
+                  private val w = (280 * scale).toInt()
+                  private val h = (260 * scale).toInt()
+
+                  private var knobX = w * 0.39f
+                  private var knobY = h * 0.50f
+
+                  private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#AA181818") }
+                  private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      strokeWidth = 4f
+                      color = Color.WHITE
+                  }
+                  private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.parseColor("#555555")
+                      strokeWidth = 14f * scale
+                      strokeCap = Paint.Cap.ROUND
+                  }
+                  private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.LTGRAY
+                      textSize = 24f * scale
+                      textAlign = Paint.Align.CENTER
+                      typeface = Typeface.DEFAULT_BOLD
+                  }
+                  private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D50000") }
+                  private val knobTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.WHITE
+                      textSize = 24f * scale
+                      textAlign = Paint.Align.CENTER
+                      typeface = Typeface.DEFAULT_BOLD
+                  }
+
+                  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                      setMeasuredDimension(w, h)
+                  }
+
+                  fun updateKnobPosition(x: Float, y: Float) {
+                      knobX = x.coerceIn(width * 0.14f, width * 0.86f)
+                      knobY = y.coerceIn(height * 0.22f, height * 0.78f)
+                  }
+
+                  fun detectGearAt(x: Float, y: Float): Int? {
+                      val col = ((x / width) * 4).toInt().coerceIn(0, 3)
+                      val topThreshold = height * 0.34f
+                      val bottomThreshold = height * 0.66f
+
+                      return when {
+                          y < topThreshold -> when (col) {
+                              0 -> -1
+                              1 -> 1
+                              2 -> 3
+                              3 -> 5
+                              else -> null
+                          }
+                          y > bottomThreshold -> when (col) {
+                              1 -> 2
+                              2 -> 4
+                              3 -> 6
+                              else -> null
+                          }
+                          else -> 0
+                      }
+                  }
+
+                  fun snapKnobToGear(gear: Int) {
+                      val cols = floatArrayOf(width * 0.16f, width * 0.39f, width * 0.62f, width * 0.85f)
+                      val topY = height * 0.24f
+                      val midY = height * 0.50f
+                      val botY = height * 0.76f
+
+                      when (gear) {
+                          -1 -> { knobX = cols[0]; knobY = topY }
+                          1 -> { knobX = cols[1]; knobY = topY }
+                          2 -> { knobX = cols[1]; knobY = botY }
+                          3 -> { knobX = cols[2]; knobY = topY }
+                          4 -> { knobX = cols[2]; knobY = botY }
+                          5 -> { knobX = cols[3]; knobY = topY }
+                          6 -> { knobX = cols[3]; knobY = botY }
+                          else -> { knobX = cols[1]; knobY = midY }
+                      }
+                  }
+
+                  override fun onDraw(canvas: Canvas) {
+                      val rect = RectF(4f, 4f, width - 4f, height - 4f)
+                      canvas.drawRoundRect(rect, 20f, 20f, bgPaint)
+
+                      borderPaint.color = if (isEditMode) Color.CYAN else Color.WHITE
+                      canvas.drawRoundRect(rect, 20f, 20f, borderPaint)
+
+                      val cols = floatArrayOf(width * 0.16f, width * 0.39f, width * 0.62f, width * 0.85f)
+                      val topY = height * 0.24f
+                      val midY = height * 0.50f
+                      val botY = height * 0.76f
+
+                      canvas.drawLine(cols[0], midY, cols[3], midY, trackPaint)
+                      canvas.drawLine(cols[0], topY, cols[0], midY, trackPaint)
+                      canvas.drawLine(cols[1], topY, cols[1], botY, trackPaint)
+                      canvas.drawLine(cols[2], topY, cols[2], botY, trackPaint)
+                      canvas.drawLine(cols[3], topY, cols[3], botY, trackPaint)
+
+                      canvas.drawText("R", cols[0], topY - 16f, labelPaint)
+                      canvas.drawText("1", cols[1], topY - 16f, labelPaint)
+                      canvas.drawText("2", cols[1], botY + 32f, labelPaint)
+                      canvas.drawText("3", cols[2], topY - 16f, labelPaint)
+                      canvas.drawText("4", cols[2], botY + 32f, labelPaint)
+                      canvas.drawText("5", cols[3], topY - 16f, labelPaint)
+                      canvas.drawText("6", cols[3], botY + 32f, labelPaint)
+
+                      val radius = 26f * (width / 280f)
+                      canvas.drawCircle(knobX, knobY, radius, knobPaint)
+                      val gearStr = when (activeGear) {
+                          -1 -> "R"
+                          0 -> "N"
+                          else -> activeGear.toString()
+                      }
+                      canvas.drawText(gearStr, knobX, knobY + 8f, knobTextPaint)
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/custom/toe3overlay/MainActivity.kt
+          package com.custom.toe3overlay
+
+          import android.accessibilityservice.AccessibilityServiceInfo
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.accessibility.AccessibilityManager
+          import android.widget.*
+
+          class MainActivity : Activity() {
+
+              private lateinit var tvStatusOverlay: TextView
+              private lateinit var tvStatusAccess: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("toe3_prefs", Context.MODE_PRIVATE)
+
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                  }
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(40, 50, 40, 50)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "ToE3 Manual Clutch & H-Shifter"
+                      textSize = 20f
+                      setTextColor(Color.WHITE)
+                  }
+                  root.addView(title)
+
+                  tvStatusOverlay = TextView(this).apply {
+                      textSize = 14f
+                      setPadding(0, 24, 0, 8)
+                  }
+                  val btnPermOverlay = Button(this).apply {
+                      text = "1. Izin Overlay (Tampil di Atas Aplikasi)"
+                      setOnClickListener {
+                          val intent = Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                          startActivity(intent)
+                      }
+                  }
+
+                  tvStatusAccess = TextView(this).apply {
+                      textSize = 14f
+                      setPadding(0, 24, 0, 8)
+                  }
+                  val btnPermAccess = Button(this).apply {
+                      text = "2. Izin Accessibility (Auto-Tap Gigi)"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  }
+
+                  root.addView(tvStatusOverlay)
+                  root.addView(btnPermOverlay)
+                  root.addView(tvStatusAccess)
+                  root.addView(btnPermAccess)
+
+                  root.addView(createSliderBlock("Ukuran Pedal Kopling", "clutch_scale", prefs, 50, 200, 100))
+                  root.addView(createSliderBlock("Ukuran H-Shifter", "shifter_scale", prefs, 50, 200, 100))
+                  root.addView(createSliderBlock("Transparansi Overlay (%)", "overlay_alpha", prefs, 20, 100, 85))
+
+                  val btnStart = Button(this).apply {
+                      text = "START / APPLY OVERLAY"
+                      setBackgroundColor(Color.parseColor("#FF6D00"))
+                      setTextColor(Color.WHITE)
+                      setOnClickListener {
+                          if (!Settings.canDrawOverlays(this@MainActivity)) {
+                              Toast.makeText(this@MainActivity, "Aktifkan izin Overlay dulu!", Toast.LENGTH_SHORT).show()
+                              return@setOnClickListener
+                          }
+                          stopService(Intent(this@MainActivity, OverlayService::class.java))
+                          startService(Intent(this@MainActivity, OverlayService::class.java))
+                          Toast.makeText(this@MainActivity, "Overlay Aktif! Buka ToE3 sekarang.", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  val btnReset = Button(this).apply {
+                      text = "RESET POSISI DEFAULT"
+                      setOnClickListener {
+                          prefs.edit()
+                              .remove("clutch_x").remove("clutch_y")
+                              .remove("shifter_x").remove("shifter_y")
+                              .remove("bar_x").remove("bar_y")
+                              .apply()
+                          Toast.makeText(this@MainActivity, "Posisi di-reset! Tekan Start/Apply.", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  val btnStop = Button(this).apply {
+                      text = "MATIKAN OVERLAY"
+                      setOnClickListener {
+                          stopService(Intent(this@MainActivity, OverlayService::class.java))
+                      }
+                  }
+
+                  val spacer = Space(this).apply { minimumHeight = 30 }
+                  root.addView(spacer)
+                  root.addView(btnStart)
+                  root.addView(btnReset)
+                  root.addView(btnStop)
+
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              private fun createSliderBlock(
+                  label: String,
+                  key: String,
+                  prefs: android.content.SharedPreferences,
+                  min: Int,
+                  max: Int,
+                  defaultPct: Int
+              ): LinearLayout {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(0, 24, 0, 8)
+                  }
+                  val currentPct = (prefs.getFloat(key, defaultPct / 100f) * 100).toInt()
+                  val tv = TextView(this).apply {
+                      text = "$label: $currentPct%"
+                      setTextColor(Color.LTGRAY)
+                  }
+                  val seek = SeekBar(this).apply {
+                      this.max = max - min
+                      progress = (currentPct - min).coerceIn(0, max - min)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                              val valPct = p + min
+                              tv.text = "$label: $valPct%"
+                              prefs.edit().putFloat(key, valPct / 100f).apply()
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  }
+                  box.addView(tv)
+                  box.addView(seek)
+                  return box
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val overlayOk = Settings.canDrawOverlays(this)
+                  tvStatusOverlay.text = if (overlayOk) "Status Overlay: AKTIF" else "Status Overlay: BELUM AKTIF"
+                  tvStatusOverlay.setTextColor(if (overlayOk) Color.GREEN else Color.RED)
+
+                  val accessOk = isAccessibilityEnabled()
+                  tvStatusAccess.text = if (accessOk) "Status Accessibility: AKTIF" else "Status Accessibility: BELUM AKTIF"
+                  tvStatusAccess.setTextColor(if (accessOk) Color.GREEN else Color.RED)
+              }
+
+              private fun isAccessibilityEnabled(): Boolean {
+                  val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+                  val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                  return enabledServices.any { it.resolveInfo.serviceInfo.packageName == packageName }
+              }
+          }
+          EOF
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToE3-Manual-Overlay-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
